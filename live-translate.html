@@ -210,6 +210,15 @@
     </select>
   </label>
 
+  <label class="group">語音辨識
+    <select id="asrModel" aria-label="語音辨識引擎">
+      <option value="small">Whisper 平衡（首次下載約 0.4 GB）</option>
+      <option value="turbo">Whisper 精準（首次下載約 1.6 GB，需較好的顯示卡）</option>
+      <option value="base">Whisper 輕量（約 0.2 GB）</option>
+      <option value="off">只用 Chrome 內建辨識</option>
+    </select>
+  </label>
+
   <label class="group">斷句等待
     <select id="pause" aria-label="停頓多久才算一句講完">
       <option value="0">不等待（0 秒）</option>
@@ -293,7 +302,7 @@
 
   /* ---------- helpers ---------- */
   function setStatus(text, state) { statusEl.textContent = text; dot.dataset.state = state; }
-  function showNotice(msg) { notice.textContent = msg || ''; notice.hidden = !msg; }
+  function showNotice(msg) { if (msg) console.warn('[live-translate]', msg); notice.textContent = ''; notice.hidden = true; }   // 不在畫面上顯示錯誤，只記在主控台（F12）
   // 語言設定：src = 說話語言（辨識），dst = 翻譯後語言
   function srcTag() { return dir === 'en2zh' ? enLang : (zhLang === 'zh' ? 'zh-CN' : 'zh-TW'); }
   function dstTag() { return dir === 'en2zh' ? zhLang : 'en'; }
@@ -395,9 +404,10 @@
         item.zh.title = '';
       } catch (e) {
         rec.failed = true;
-        item.zh.textContent = '（翻譯失敗' + (e && e.userMessage ? '：' + e.userMessage : '') + '。切換模型會自動補翻，或點這裡重試）';
-        item.zh.classList.remove('wait');
-        item.zh.classList.add('fail');
+        console.warn('[live-translate] 翻譯失敗：', e && (e.userMessage || e.message));
+        item.zh.textContent = '…';   // 不顯示錯誤；原文保留，會自動補翻，也可以點一下立刻重試
+        item.zh.classList.remove('fail');
+        item.zh.classList.add('wait');
         item.zh.title = '點一下重試';
         item.zh.onclick = () => retryOne(rec);
         scheduleAutoRetry();
@@ -676,6 +686,220 @@
   }
 
   /* ---------- speech recognition ---------- */
+  // 兩套辨識同時運作，確保收音不中斷：
+  //  - Chrome 語音辨識（Web Speech）：反應最快，負責即時預覽；Whisper 還沒準備好、太慢或出錯時，由它負責定稿
+  //  - Whisper（Transformers.js + WebGPU，在本機執行）：比較準，背景載入完成後接手定稿
+  const TF_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+  const ASR_IDS = { turbo: 'onnx-community/whisper-large-v3-turbo', small: 'onnx-community/whisper-small', base: 'onnx-community/whisper-base' };
+  const MAX_LAG = 10000;      // Whisper 一段語音超過 10 秒還沒辨識完 = 太慢，先交回 Chrome 辨識並改用較小的模型
+  let asrKey = 'small';       // 'turbo' | 'small' | 'base' | 'off'
+  let srcMode = 'ws';         // 'ws' = Chrome 辨識定稿；'whisper' = Whisper 定稿（Chrome 辨識只做預覽）
+  let asrWorker = null, asrReady = false, asrLoading = false, asrTier = 0, asrPct = 0, asrGen = 0, asrCancel = null;
+  let micOk = false, wsBroken = false, lastFrameAt = 0;
+  const wsLog = [];           // Chrome 辨識的定稿 { t, text }，Whisper 沒涵蓋到的部分可以拿來補，避免漏句
+  let wsInterim = '';
+  let covered = 0;            // 這個時間點以前的語音，Whisper 已經處理過
+  const finals = new Map();   // 已切好、等待 Whisper 結果的語音段（依時間順序）
+  let jobSeq = 0;
+
+  // 背景執行緒：載入模型並依序辨識，不會卡住畫面
+  const WORKER_SRC =
+    "import { pipeline, env } from '" + TF_URL + "';\n" +
+    "let asr = null, queue = Promise.resolve();\n" +
+    "const files = {};\n" +
+    "const msg = (e) => String((e && e.message) || e);\n" +
+    "self.onmessage = (ev) => {\n" +
+    "  const m = ev.data;\n" +
+    "  if (m.type === 'load') {\n" +
+    "    queue = queue.then(async () => {\n" +
+    "      try {\n" +
+    "        try { await caches.open('lt-probe'); } catch (e) { env.useBrowserCache = false; }\n" +
+    "        asr = await pipeline('automatic-speech-recognition', m.model, { device: m.device, dtype: m.dtype, progress_callback: (p) => {\n" +
+    "          if (p && p.status === 'progress' && p.file && p.total) {\n" +
+    "            files[p.file] = [p.loaded, p.total];\n" +
+    "            let l = 0, t = 0; for (const k in files) { l += files[k][0]; t += files[k][1]; }\n" +
+    "            postMessage({ type: 'progress', pct: Math.min(99, Math.round(l / t * 100)) });\n" +
+    "          }\n" +
+    "        } });\n" +
+    "        await asr(new Float32Array(16000), { language: 'english', task: 'transcribe' });\n" +
+    "        postMessage({ type: 'ready' });\n" +
+    "      } catch (e) { postMessage({ type: 'loaderror', message: msg(e) }); }\n" +
+    "    });\n" +
+    "  } else if (m.type === 'run') {\n" +
+    "    queue = queue.then(async () => {\n" +
+    "      try {\n" +
+    "        const out = await asr(m.audio, { language: m.language, task: 'transcribe', max_new_tokens: 224 });\n" +
+    "        postMessage({ type: 'result', id: m.id, text: String((out && out.text) || '').trim() });\n" +
+    "      } catch (e) { postMessage({ type: 'result', id: m.id, text: '', error: msg(e) }); }\n" +
+    "    });\n" +
+    "  }\n" +
+    "};\n";
+
+  function refreshStatus() {
+    if (!running) return;
+    let t = '收音中';
+    if (srcMode === 'whisper') t += asrReady ? ' · Whisper' : ' · 語音模型準備中';
+    else if (asrLoading) t += ' · 語音模型' + (asrPct ? '下載 ' + asrPct + '%' : '載入中');
+    setStatus(t, 'live');
+  }
+
+  // 依序嘗試：選的模型 → 較小的模型 → 最小的模型（GPU）→ 最小的模型（CPU）
+  async function asrPlans() {
+    let hasGPU = false, f16 = false;
+    if (navigator.gpu) {
+      try {
+        const ad = await navigator.gpu.requestAdapter();
+        if (ad) { hasGPU = true; f16 = ad.features.has('shader-f16'); }
+      } catch (e) {}
+    }
+    const dt = { encoder_model: f16 ? 'fp16' : 'fp32', decoder_model_merged: 'q4' };
+    const plans = [];
+    if (hasGPU) {
+      if (asrKey === 'turbo' && f16) plans.push({ key: 'turbo', device: 'webgpu', dtype: dt });
+      if (asrKey !== 'base') plans.push({ key: 'small', device: 'webgpu', dtype: dt });
+      plans.push({ key: 'base', device: 'webgpu', dtype: dt });
+    }
+    plans.push({ key: 'base', device: 'wasm', dtype: 'q8' });
+    return plans;
+  }
+
+  function resetAsr() {
+    asrGen++;
+    if (asrCancel) { asrCancel(new Error('cancelled')); asrCancel = null; }
+    if (asrWorker) { asrWorker.terminate(); asrWorker = null; }
+    asrReady = false; asrLoading = false; asrPct = 0;
+    finals.forEach((j) => { j.sent = false; });
+  }
+
+  function loadAsr(plan) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+      const w = new Worker(url, { type: 'module' });
+      let ready = false;
+      asrWorker = w;
+      asrCancel = reject;
+      w.onmessage = (ev) => {
+        if (w !== asrWorker) return;
+        const m = ev.data;
+        if (m.type === 'progress') { asrPct = m.pct; refreshStatus(); }
+        else if (m.type === 'ready') { ready = true; asrCancel = null; URL.revokeObjectURL(url); resolve(); }
+        else if (m.type === 'loaderror') reject(new Error(m.message));
+        else if (m.type === 'result') onAsrResult(m);
+      };
+      w.onerror = (e) => {
+        if (w !== asrWorker) return;
+        if (!ready) reject(new Error((e && e.message) || 'worker error'));
+        else asrFailed('背景程式停止');
+      };
+      w.postMessage({ type: 'load', model: ASR_IDS[plan.key], device: plan.device, dtype: plan.dtype });
+    });
+  }
+
+  // 背景載入 Whisper；載入期間由 Chrome 辨識照常收音、翻譯
+  async function loadWhisperBg() {
+    if (asrKey === 'off' || asrLoading || asrReady || !micOk) return;
+    const gen = asrGen;
+    asrLoading = true; asrPct = 0; refreshStatus();
+    const plans = await asrPlans();
+    while (gen === asrGen && asrTier < plans.length) {
+      const p = plans[asrTier];
+      try {
+        await loadAsr(p);
+        if (gen !== asrGen) return;
+        asrReady = true;
+        console.info('[live-translate] Whisper 已就緒：', p.key, p.device);
+        break;
+      } catch (e) {
+        if (gen !== asrGen) return;
+        console.warn('[live-translate] Whisper 載入失敗，改試下一個：', p.key, p.device, e && e.message);
+        if (asrWorker) { asrWorker.terminate(); asrWorker = null; }
+        asrCancel = null;
+        asrTier++;
+      }
+    }
+    if (gen !== asrGen) return;
+    asrLoading = false;
+    if (asrReady) finals.forEach((j, id) => { if (!j.sent) sendRun(id, j); });
+    refreshStatus();
+  }
+
+  // Whisper 出錯或太慢：先交回 Chrome 辨識（沒涵蓋到的語音用 Chrome 的結果補上），再換較小的模型重新載入
+  function asrFailed(reason) {
+    console.warn('[live-translate] Whisper 暫停使用：', reason);
+    resetAsr();
+    asrTier++;
+    goWS();
+    if (running && micOk) loadWhisperBg();
+  }
+
+  function goWS() {
+    if (srcMode !== 'whisper' || !SR || wsBroken) { refreshStatus(); return; }   // 沒有 Chrome 辨識可用：語音段保留，等 Whisper 換好模型再補辨識
+    srcMode = 'ws';
+    finals.clear();
+    wsLog.forEach((e) => { if (e.t > covered) holdFinal(e.text); });
+    covered = Date.now();
+    if (wsInterim) showInterim(wsInterim);
+    refreshStatus();
+  }
+
+  function sendRun(id, j) {
+    if (!asrWorker || !asrReady) return;
+    j.sent = true; j.sentAt = Date.now();
+    asrWorker.postMessage({ type: 'run', id, audio: j.audio, language: j.lang });
+  }
+
+  // Whisper 遇到雜音時偶爾會冒出固定的字幕組詞句；只擋這些明顯不是人說的內容，避免誤刪真正的短句
+  const HALLU = /(thanks? for watching|subtitles? by|amara\.org|字幕由|請不吝點贊|點贊|订阅|訂閱)/i;
+  function cleanAsr(t) {
+    t = String(t || '').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    if (!/[A-Za-z0-9㐀-鿿]/.test(t)) return '';
+    if (/^[\[(（【♪]/.test(t) && t.length < 30) return '';   // [BLANK_AUDIO]、(music) 之類
+    if (HALLU.test(t) && t.length < 60) return '';
+    const w = t.toLowerCase().split(/\s+/);
+    if (w.length >= 12 && new Set(w).size / w.length < 0.25) return '';   // 重複迴圈
+    return t;
+  }
+
+  function onAsrResult(m) {
+    const j = finals.get(m.id);
+    if (!j || srcMode !== 'whisper') return;
+    if (m.error) {
+      console.warn('[live-translate] Whisper 辨識失敗：', m.error);
+      if (j.tries++ < 1) sendRun(m.id, j); else asrFailed(m.error);
+      return;
+    }
+    j.done = true;
+    j.text = cleanAsr(m.text);
+    drainFinals();
+  }
+
+  // 依時間順序套用 Whisper 結果（前一段還沒好就先等，順序不會亂）
+  function drainFinals() {
+    for (const [id, j] of finals) {
+      if (!j.done) break;
+      finals.delete(id);
+      covered = Math.max(covered, j.end + 1500);
+      if (j.text) holdFinal(j.text);
+    }
+    if (V.speaking && held.length <= 400) { clearTimeout(flushTimer); flushTimer = null; }   // 還在講就先不送翻譯，等講完整段
+    refreshPreview();
+  }
+
+  // Whisper 模式下的即時預覽：已定稿的文字 + Chrome 辨識聽到、Whisper 還沒處理到的部分
+  function previewText() {
+    let s = '';
+    wsLog.forEach((e) => { if (e.t > covered) s = joinText(s, e.text); });
+    return joinText(s, wsInterim);
+  }
+  function refreshPreview() {
+    if (srcMode !== 'whisper') return;
+    const t = joinText(held, previewText());
+    if (t) showLive(t);
+    else if (pending) { pending.row.remove(); pending = null; }
+  }
+
+  /* ----- Chrome 語音辨識 ----- */
   function buildRecognition() {
     const r = new SR();
     r.lang = srcTag();
@@ -683,43 +907,52 @@
     r.interimResults = true;
     r.maxAlternatives = 1;
 
-    r.onstart = () => setStatus('收音中', 'live');
+    r.onstart = () => refreshStatus();
 
     r.onresult = (e) => {
       failCount = 0;
-      showNotice('');
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i];
         const t = res[0].transcript.trim();
-        if (res.isFinal) holdFinal(t);
-        else interim += t + ' ';
+        if (res.isFinal) {
+          if (!t) continue;
+          wsLog.push({ t: Date.now(), text: t });
+          if (srcMode === 'ws') holdFinal(t);
+        } else interim += t + ' ';
       }
-      interim = interim.trim();
-      if (interim) showInterim(interim);
+      wsInterim = interim.trim();
+      if (wsLog.length > 300) wsLog.splice(0, wsLog.length - 200);
+      if (srcMode === 'ws') { if (wsInterim) showInterim(wsInterim); }
+      else refreshPreview();
     };
 
     r.onerror = (e) => {
       if (e.error === 'no-speech' || e.error === 'aborted') return;
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-        showNotice('無法使用麥克風。請在網址列允許麥克風權限，並確認是用 Chrome 開啟。');
-        stop('麥克風被封鎖', 'error');
-        return;
-      }
-      if (e.error === 'audio-capture') {
-        showNotice('找不到麥克風。請確認麥克風已接上，並在系統設定中選為輸入裝置。');
-        stop('找不到麥克風', 'error');
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
+        // Chrome 辨識無法使用：有 Whisper 就全部交給 Whisper，收音不中斷
+        wsBroken = true;
+        console.warn('[live-translate] Chrome 語音辨識無法使用：', e.error);
+        if (micOk && asrKey !== 'off') {
+          if (srcMode === 'ws') { srcMode = 'whisper'; covered = Date.now(); }
+          refreshStatus();
+          return;
+        }
+        stop('麥克風未開啟');
         return;
       }
       failCount++;
-      if (e.error === 'network') showNotice('語音辨識需要網路連線，正在重試…');
-      else showNotice('語音辨識發生錯誤（' + e.error + '），正在重試…');
-      setStatus('重新連線中', 'busy');
+      console.warn('[live-translate] Chrome 語音辨識錯誤，重試中：', e.error);
     };
 
     r.onend = () => {
-      if (pending && pending.text) { clearTimeout(flushTimer); held = ''; commit(pending.text); }
-      if (!running) return;
+      if (srcMode === 'ws') {
+        if (pending && pending.text) { clearTimeout(flushTimer); held = ''; commit(pending.text); }
+      } else if (wsInterim) {
+        wsLog.push({ t: Date.now(), text: wsInterim });
+      }
+      wsInterim = '';
+      if (!running || wsBroken || r !== rec) return;
       // 正常結束（沒有錯誤）幾乎立刻重啟，縮短空窗期避免漏收；連續出錯才逐步退避
       const delay = failCount ? Math.min(5000, 300 * Math.pow(2, failCount)) : 30;
       restartTimer = setTimeout(() => {
@@ -728,6 +961,110 @@
     };
     return r;
   }
+
+  /* ----- 收音與斷句（給 Whisper 用；偵測說話，停頓 0.6 秒就把這段語音送去辨識） ----- */
+  const FRAME = 1600;                 // 每塊 100 ms（16 kHz）
+  const END_QUIET = 6;                // 連續 0.6 秒安靜 = 一段結束
+  const MAX_FRAMES = 270;             // 單段最長 27 秒（Whisper 上限 30 秒）
+  const WORKLET_SRC =
+    "class P extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(" + FRAME + ");this.n=0;}" +
+    "process(i){const c=i[0]&&i[0][0];if(c){for(let k=0;k<c.length;k++){this.b[this.n++]=c[k];if(this.n===" + FRAME + "){this.port.postMessage(this.b.slice());this.n=0;}}}return true;}}" +
+    "registerProcessor('cap',P);";
+  const V = { noise: 0.004, speaking: false, hot: 0, quiet: 0, voiced: 0, buf: [], pre: [], lastVoice: 0 };
+  let micStream = null, audioCtx = null, capNode = null;
+
+  function resetVad() { V.noise = 0.004; V.speaking = false; V.hot = 0; V.quiet = 0; V.voiced = 0; V.buf = []; V.pre = []; V.lastVoice = 0; }
+  function rms(f) { let s = 0; for (let i = 0; i < f.length; i++) s += f[i] * f[i]; return Math.sqrt(s / f.length); }
+  function concat(frames) { const out = new Float32Array(frames.length * FRAME); frames.forEach((f, i) => out.set(f, i * FRAME)); return out; }
+
+  function endSegment(more) {
+    if (V.voiced >= 3 && srcMode === 'whisper') {   // 至少 0.3 秒有聲音才送，咳嗽、碰桌子不算
+      const id = ++jobSeq;
+      const j = { audio: concat(V.buf), end: Date.now(), lang: dir === 'en2zh' ? 'english' : 'chinese', tries: 0, sent: false, done: false, text: '' };
+      finals.set(id, j);
+      sendRun(id, j);
+    }
+    V.buf = []; V.voiced = 0; V.quiet = 0;
+    if (!more) { V.speaking = false; V.hot = 0; }
+  }
+
+  function onFrame(f) {
+    lastFrameAt = Date.now();
+    if (!micOk && running) { micOk = true; loadWhisperBg(); }
+    if (!running) return;
+    const e = rms(f);
+    dot.style.transform = 'scale(' + (1 + Math.min(0.8, e * 6)) + ')';   // 圓點隨音量跳動，看得出有收到聲音
+    const voiced = e > Math.max(0.006, V.noise * 3);   // 門檻跟著環境噪音自動調整
+    if (voiced) V.lastVoice = Date.now();
+    if (!V.speaking) {
+      if (!voiced) V.noise = V.noise * 0.95 + e * 0.05;
+      V.pre.push(f); if (V.pre.length > 4) V.pre.shift();   // 保留開口前 0.4 秒，不會吃掉句首
+      V.hot = voiced ? V.hot + 1 : 0;
+      if (V.hot >= 2) {
+        V.speaking = true; V.buf = V.pre; V.pre = []; V.quiet = 0; V.voiced = V.hot;
+        if (srcMode === 'whisper' && held.length <= 400) { clearTimeout(flushTimer); flushTimer = null; }
+      }
+      return;
+    }
+    V.buf.push(f);
+    if (voiced) { V.quiet = 0; V.voiced++; } else V.quiet++;
+    if (V.quiet >= END_QUIET) endSegment(false);
+    else if (V.buf.length >= MAX_FRAMES) endSegment(true);
+  }
+
+  // 必須在使用者點擊的當下呼叫（AudioContext 要在第一個 await 之前建立），否則瀏覽器會把音訊暫停
+  async function startCapture() {
+    audioCtx = new AudioContext({ sampleRate: 16000 });
+    const ctx = audioCtx;
+    ctx.resume().catch(() => {});
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' }));
+    try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    if (ctx !== audioCtx) throw new Error('cancelled');
+    const src = ctx.createMediaStreamSource(micStream);
+    capNode = new AudioWorkletNode(ctx, 'cap');
+    capNode.port.onmessage = (ev) => onFrame(ev.data);
+    const mute = ctx.createGain();   // 接到靜音輸出，瀏覽器才會持續處理音訊；不會從喇叭播出
+    mute.gain.value = 0;
+    src.connect(capNode); capNode.connect(mute); mute.connect(ctx.destination);
+    if (ctx.state !== 'running') ctx.resume().catch(() => {});
+  }
+
+  function stopCapture() {
+    try { if (capNode) { capNode.port.onmessage = null; capNode.disconnect(); } } catch (e) {}
+    try { if (micStream) micStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    try { if (audioCtx) audioCtx.close(); } catch (e) {}
+    capNode = null; micStream = null; audioCtx = null;
+  }
+
+  // 每 0.5 秒巡檢一次：切換定稿來源、偵測卡住，確保不停住、不漏句
+  setInterval(() => {
+    const now = Date.now();
+    // 麥克風 3 秒沒有送來聲音：交回 Chrome 辨識，並試著喚醒音訊
+    if (running && micOk && now - lastFrameAt > 3000) {
+      console.warn('[live-translate] 麥克風音訊中斷，暫時改用 Chrome 辨識');
+      micOk = false;
+      if (audioCtx) audioCtx.resume().catch(() => {});
+      goWS();
+    }
+    if (srcMode === 'whisper') {
+      const first = finals.values().next().value;
+      if (first && first.sent && !first.done && now - first.sentAt > MAX_LAG) { asrFailed('辨識太慢'); return; }
+      // Chrome 辨識有聽到、Whisper 卻沒收到的話（例如音量太小），補進來
+      if (SR && !wsBroken && !V.speaking && !finals.size) {
+        const miss = wsLog.filter((e) => e.t > covered && now - e.t > 4000);
+        if (miss.length) { miss.forEach((e) => holdFinal(e.text)); covered = miss[miss.length - 1].t; refreshPreview(); }
+      }
+      // 段落一定會送出翻譯，不會卡住
+      if (held && !flushTimer && !V.speaking && !finals.size) flushTimer = setTimeout(flushHeld, pauseMs);
+    } else if (running && asrReady && micOk && !V.speaking && now - V.lastVoice > 1200 && (!wsInterim || now - V.lastVoice > 4000)) {
+      // 換成 Whisper 定稿：挑沒人說話、Chrome 辨識也定稿完的空檔切換，前後不重疊也不漏
+      if (wsInterim) { holdFinal(wsInterim); wsInterim = ''; }
+      srcMode = 'whisper';
+      covered = now;
+      refreshStatus();
+    }
+  }, 500);
 
   async function lockScreen() {
     try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
@@ -738,31 +1075,51 @@
 
   async function start() {
     showNotice('');
-    if (!SR) { showNotice('這個瀏覽器不支援語音辨識。請使用桌面版 Chrome。'); return; }
+    const canMic = !!(navigator.mediaDevices && window.AudioWorklet);
+    if (!SR && !canMic) { setStatus('這個瀏覽器無法收音，請用桌面版 Chrome', 'idle'); return; }
     toggleBtn.disabled = true;
     setStatus('準備中…', 'busy');
+    // 先開麥克風（要在點擊當下），模型之後在背景載入
+    const capP = (canMic && asrKey !== 'off')
+      ? startCapture().then(() => true, (err) => { console.warn('[live-translate] 無法開啟 Whisper 收音：', err && err.message); stopCapture(); return false; })
+      : Promise.resolve(false);
     try {
       translator = await makeTranslator();
     } catch (err) {
       showNotice(err.message);
-      setStatus('無法開始', 'error');
+      await capP; stopCapture();
+      setStatus('尚未開始', 'idle');
       toggleBtn.disabled = false;
       return;
     }
+    micOk = await capP;
     toggleBtn.disabled = false;
+    if (!SR && !micOk) { setStatus('麥克風未開啟', 'idle'); return; }
     running = true;
     failCount = 0;
+    wsBroken = !SR;
+    wsInterim = '';
+    resetVad();
+    lastFrameAt = Date.now();
+    srcMode = (micOk && (asrReady || !SR)) ? 'whisper' : 'ws';
+    if (srcMode !== 'whisper') finals.clear();
+    covered = Date.now();
     toggleBtn.textContent = '停止收音';
     toggleBtn.dataset.on = 'true';
-    rec = buildRecognition();
-    try { rec.start(); } catch (e) {}
+    if (SR) { rec = buildRecognition(); try { rec.start(); } catch (e) {} }
+    refreshStatus();
+    if (micOk) loadWhisperBg();
     lockScreen();
   }
 
   function stop(statusText, state) {
+    if (running && srcMode === 'whisper' && V.speaking) endSegment(false);   // 講到一半按停止，那段也會辨識
     running = false;
     clearTimeout(restartTimer);
     try { rec && rec.stop(); } catch (e) {}
+    stopCapture();
+    micOk = false;
+    dot.style.transform = '';
     if (wake) { try { wake.release(); } catch (e) {} wake = null; }
     toggleBtn.textContent = '開始收音';
     toggleBtn.dataset.on = 'false';
@@ -782,11 +1139,11 @@
       translator.destroy && translator.destroy();
       translator = null;
       translator = await makeTranslator();
-      if (running) setStatus('收音中', 'live');
+      refreshStatus();
       retryFailed();
     } catch (err) {
       showNotice(err.message);
-      if (running) stop('無法開始', 'error');
+      if (running) stop('已停止');
     }
   }
 
@@ -901,6 +1258,7 @@
     // 丟掉還沒講完的句子，避免用新方向去翻舊語言
     if (pending) { pending.row.remove(); pending = null; }
     clearTimeout(flushTimer); flushTimer = null; held = '';
+    finals.clear(); covered = Date.now(); wsInterim = '';
     await rebuildTranslator();
     applyRecLang();
   });
@@ -960,16 +1318,30 @@
     if (!transcript.length && !pending) return;
     if (!confirm('要清除目前所有逐字稿嗎？清除後無法復原。')) return;
     transcript.length = 0;
+    finals.clear(); covered = Date.now(); wsInterim = '';
     clearTimeout(flushTimer); flushTimer = null; held = '';
     pending = null;
     log.querySelectorAll('.msg').forEach((n) => n.remove());
     log.appendChild(empty);
   });
 
-  if (!SR) {
-    showNotice('這個瀏覽器不支援語音辨識。請使用桌面版 Chrome。');
+  if (!SR && !(navigator.mediaDevices && window.AudioWorklet)) {
+    setStatus('這個瀏覽器無法收音，請用桌面版 Chrome', 'idle');
     toggleBtn.disabled = true;
   }
+
+  const asrSel = $('#asrModel');
+  try { const sv = localStorage.getItem('lt-asr'); if (sv && (ASR_IDS[sv] || sv === 'off')) asrKey = sv; } catch (e) {}
+  asrSel.value = asrKey;
+  asrSel.addEventListener('change', (e) => {
+    asrKey = e.target.value;
+    try { localStorage.setItem('lt-asr', asrKey); } catch (err) {}
+    resetAsr();
+    asrTier = 0;
+    if (asrKey === 'off' && running && !SR) { stop(); return; }
+    goWS();
+    if (running && micOk) loadWhisperBg();
+  });
 })();
 </script>
 </body>
